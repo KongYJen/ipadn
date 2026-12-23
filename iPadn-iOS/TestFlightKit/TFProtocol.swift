@@ -19,7 +19,7 @@ public enum TFConstants {
     public static let macOSVersion = "15.6"
     public static let macOSBuild = "24G84"
     public static let authClientInfo =
-        "<MacBookPro18,3> <macOS;15.6;24G84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        "<MacBookPro18,3> <Mac OS X;15.6;24G84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
     /// The Store/TestFlight user agent for the auth calls.
     ///
     /// Apple routes GrandSlam by user agent: presenting a TestFlight-on-iOS agent

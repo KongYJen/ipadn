@@ -134,6 +134,7 @@ public enum TFLogin {
         private let lock = NSLock()
         private var lastSummary: String?
         private var confirmed2FA = false
+        private var challengePresented = false
         private var retriedPost2FA503 = false
 
         func record(_ summary: String) {
@@ -152,6 +153,20 @@ public enum TFLogin {
             lock.lock()
             confirmed2FA = true
             lock.unlock()
+        }
+
+        func markChallengePresented() {
+            lock.lock()
+            challengePresented = true
+            lock.unlock()
+        }
+
+        /// True once a 2FA challenge reached the user; identity rotation must not
+        /// restart a login that already asked for a code.
+        var didPresentChallenge: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return challengePresented || confirmed2FA
         }
 
         func consumePost2FA503Retry() -> Bool {
@@ -186,45 +201,75 @@ public enum TFLogin {
         // provisioning lookup answer 404 with an empty body, which reads exactly like a
         // blocked network. Same order and headers as the working probe.
         let diagnostics = AuthDiagnosticBox()
-        let mac = try makeMacDevice(root: root, diagnostics: diagnostics, onChallenge: onChallenge, log: log)
+        let trackedOnChallenge: (@Sendable (VerificationChannel) -> Void)? = { channel in
+            diagnostics.markChallengePresented()
+            onChallenge?(channel)
+        }
+        let mac = try makeMacDevice(root: root, diagnostics: diagnostics, onChallenge: trackedOnChallenge, log: log)
         try await mac.provision()
         let macHeaders = try await mac.headers()
         let userAgent = TFConstants.storeUserAgent
         let rinfo = macHeaders["X-Apple-I-MD-RINFO"] ?? "?"
         log("sign-in: mac identity ready, rinfo " + rinfo + ", user agent pinned to the Store line")
 
-        let iphone = try await makeIPhoneDevice(root: root, userAgent: userAgent,
-                                                diagnostics: diagnostics, onChallenge: onChallenge, log: log)
         let selectPhoneCallback: (@Sendable ([TrustedPhoneNumber]) async throws -> Int64)? = phoneRelay.map { phoneRelay in
             { @Sendable phones in
                 let choices = phones.map { TrustedPhone(id: $0.id, displayNumber: $0.displayNumber) }
                 if choices.count == 1, let only = choices.first {
                     log("sign-in: single trusted SMS number, auto-selecting")
-                    onChallenge?(.sms(phoneDisplay: only.displayNumber))
+                    trackedOnChallenge?(.sms(phoneDisplay: only.displayNumber))
                     return only.id
                 }
                 log("sign-in: SMS phone selection requested (" + String(choices.count) + " number(s))")
                 let chosen = try await phoneRelay.request(choices)
                 if let match = choices.first(where: { $0.id == chosen }) {
-                    onChallenge?(.sms(phoneDisplay: match.displayNumber))
+                    trackedOnChallenge?(.sms(phoneDisplay: match.displayNumber))
                 }
                 return chosen
             }
         }
         let verification = Verification(selectPhone: selectPhoneCallback,
-                                        code: { try await relay.request() })
+                                        code: {
+                                            diagnostics.markChallengePresented()
+                                            return try await relay.request()
+                                        })
         log("sign-in: GSA login (two-factor may be required)")
-        let account: AccountSession
-        do {
-            account = try await iphone.login(email: email, password: password, verification: verification)
-        } catch {
-            if case TFError.cancelled = error { throw error }
-            if error is CancellationError || (error as NSError).code == NSURLErrorCancelled { throw error }
-            if let detail = diagnostics.snapshot(), !detail.isEmpty {
-                let base = shortDescription(error)
-                throw TFError.malformed("\(base) [\(detail)]")
+        // -29004 (environment mismatch) is Apple refusing the provisioned iphone
+        // identity before the password or any 2FA challenge is checked, so it is
+        // safe to wipe that slot and retry the login with the next identity slot.
+        // Once a challenge has reached the user we never restart the login.
+        var account: AccountSession?
+        var nextSlot = 1
+        while account == nil {
+            let (iphone, slot) = try await makeIPhoneDevice(root: root, userAgent: userAgent,
+                                                             diagnostics: diagnostics,
+                                                             onChallenge: trackedOnChallenge,
+                                                             startIndex: nextSlot, log: log)
+            do {
+                account = try await iphone.login(email: email, password: password, verification: verification)
+            } catch {
+                if case TFError.cancelled = error { throw error }
+                if error is CancellationError || (error as NSError).code == NSURLErrorCancelled { throw error }
+                let detail = diagnostics.snapshot() ?? ""
+                let isEnvironmentMismatch = shortDescription(error).contains("29004") || detail.contains("29004")
+                if isEnvironmentMismatch, !diagnostics.didPresentChallenge, slot < 4 {
+                    log("sign-in: GSA rejected iphone identity slot " + String(slot)
+                        + " with -29004 before any challenge, rotating to slot " + String(slot + 1))
+                    try? FileManager.default.removeItem(
+                        at: root.appendingPathComponent("iphone-" + String(slot), isDirectory: true))
+                    HTTPCookieStorage.shared.removeCookies(since: .distantPast)
+                    nextSlot = slot + 1
+                    continue
+                }
+                if !detail.isEmpty {
+                    let base = shortDescription(error)
+                    throw TFError.malformed("\(base) [\(detail)]")
+                }
+                throw error
             }
-            throw error
+        }
+        guard let account else {
+            throw TFError.malformed("GSA login produced no account session")
         }
         log("sign-in: account session established, id length " + String(account.accountID.count))
         guard let accountDsid = dsid(from: account) else {
@@ -365,9 +410,11 @@ public enum TFLogin {
     private static func makeIPhoneDevice(root: URL, userAgent: String?,
                                          diagnostics: AuthDiagnosticBox,
                                          onChallenge: (@Sendable (VerificationChannel) -> Void)?,
-                                         log: @escaping @Sendable (String) -> Void) async throws -> Device {
+                                         startIndex: Int = 1,
+                                         log: @escaping @Sendable (String) -> Void) async throws -> (device: Device, slot: Int) {
         var lastError: Error?
         var fallbackDevice: Device?
+        var fallbackSlot = startIndex
         func createDevice(in directory: URL) throws -> Device {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             return try Device(directory: directory,
@@ -375,11 +422,11 @@ public enum TFLogin {
                               transport: transport(diagnostics: diagnostics, onChallenge: onChallenge, log: log),
                               userAgent: userAgent,
                               clientInfo: TFConstants.authClientInfo,
-                              headers: ["X-Apple-Locale": "en_US",
-                                        "Accept-Language": "en-US",
-                                        "X-Apple-I-TimeZone": "UTC"])
+                              headers: ["X-Apple-Locale": Locale.current.identifier.replacingOccurrences(of: "-", with: "_"),
+                                        "Accept-Language": Locale.preferredLanguages.first ?? "en-US",
+                                        "X-Apple-I-TimeZone": TimeZone.current.identifier])
         }
-        for index in 1...4 {
+        for index in startIndex...4 {
             let directory = root.appendingPathComponent("iphone-" + String(index), isDirectory: true)
             let hadCachedState = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path))?.isEmpty == false)
             do {
@@ -398,8 +445,9 @@ public enum TFLogin {
                     rinfo = headers["X-Apple-I-MD-RINFO"] ?? "?"
                     log("sign-in: iphone identity attempt " + String(index) + " refreshed, rinfo " + rinfo)
                 }
-                if rinfo != "67437824" { return device }
+                if rinfo != "67437824" { return (device, index) }
                 fallbackDevice = device
+                fallbackSlot = index
             } catch {
                 lastError = error
                 log("sign-in: iphone identity " + String(index) + " unusable, " + shortDescription(error))
@@ -407,7 +455,7 @@ public enum TFLogin {
         }
         if let fallbackDevice {
             log("sign-in: all iphone slots returned rinfo 67437824, proceeding with fallback identity")
-            return fallbackDevice
+            return (fallbackDevice, fallbackSlot)
         }
         throw lastError ?? TFError.malformed("no usable iphone identity")
     }
