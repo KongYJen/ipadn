@@ -76,8 +76,8 @@ jobs:
             sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
           elif [ -d /Applications/Xcode_27.1.app ]; then
             sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
-          elif [ -d /Applications/Xcode_26.0.1.app ]; then
-            sudo xcode-select -s /Applications/Xcode_26.0.1.app/Contents/Developer
+          elif [ -d /Applications/Xcode_26.6.app ]; then
+            sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
           fi
           xcodebuild -version
           xcodebuild -showsdks
